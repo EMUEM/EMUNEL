@@ -15,6 +15,7 @@ import asyncpg
 from fastapi import APIRouter, Depends, HTTPException, Request
 
 from ..auth import sessions
+from ..config import settings
 from ..db import get_pool
 from ..services.domains import generate_domain
 from ..services import deployments as deploy_svc

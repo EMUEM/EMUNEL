@@ -180,6 +180,13 @@ class EngineEnv:
     # how long a stalled downlink client may pin the relay with a full
     # coalescing buffer before the connection is dropped (backpressure)
     backpressure_timeout_s: float = 15.0      # EMUNEL_ENGINE_BACKPRESSURE_TIMEOUT
+    # HARD WebSocket message ceiling enforced AFTER the frame pipeline: no
+    # single relayed WS frame may exceed this. Root-cause fix for the panel
+    # freeze: unbounded batches joined into multi-MB frames were compressed
+    # synchronously by permessage-deflate INSIDE the console event loop
+    # (py-spy-proven), starving every panel request for 10-25s, and strict
+    # clients rejected >4MB frames with 1009 (reconnect storms).
+    max_frame_bytes: int = 65536              # EMUNEL_ENGINE_MAX_FRAME_BYTES
 
     # ── Morphing ───────────────────────────────────────────────────────────
     morph_default_chunk: int = 16384
@@ -455,6 +462,7 @@ def parse_env(host: str = "console") -> EngineEnv:
         coalesce_timeout_ms=_int("COALESCE_TIMEOUT_MS", 8),
         coalesce_max_buffer=_int("EMUNEL_ENGINE_COALESCE_MAX_BUFFER", 262144),
         backpressure_timeout_s=max(1.0, _float("EMUNEL_ENGINE_BACKPRESSURE_TIMEOUT", 15.0)),
+        max_frame_bytes=max(1024, _int("EMUNEL_ENGINE_MAX_FRAME_BYTES", 65536)),
 
         morph_default_chunk=_int("EMUNEL_MORPH_DEFAULT_CHUNK", 16384),
         morph_default_delay_ms=_int("EMUNEL_MORPH_DEFAULT_INTER_DELAY_MS", 0),

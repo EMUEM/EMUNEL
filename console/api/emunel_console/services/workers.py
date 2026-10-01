@@ -2,6 +2,13 @@
 
 The scheduler picks an online, enabled worker in the requested region with
 spare capacity. For single-node deployments the local worker is used directly.
+
+STABILIZATION (panel-stall fix): every panel read (status / links / config /
+volume / logs) funnels through worker_call — it used to build a FRESH
+httpx.AsyncClient per call, paying connect + teardown on every Link-page poll
+and churning sockets during rapid section switching. One shared bounded
+client now serves them all (same pattern the worker's instance_proxy got in
+v1.4.1).
 """
 from __future__ import annotations
 
@@ -17,16 +24,42 @@ class WorkerError(RuntimeError):
     pass
 
 
+# shared bounded client for console -> worker control-plane calls
+_worker_client: httpx.AsyncClient | None = None
+_WORKER_LIMITS = httpx.Limits(max_connections=64, max_keepalive_connections=32)
+
+
+def _client() -> httpx.AsyncClient:
+    global _worker_client
+    if _worker_client is None or _worker_client.is_closed:
+        _worker_client = httpx.AsyncClient(
+            timeout=httpx.Timeout(connect=5.0, read=30.0, write=10.0, pool=10.0),
+            limits=_WORKER_LIMITS,
+        )
+    return _worker_client
+
+
+async def close_worker_client() -> None:
+    """Shutdown hook (console lifespan): never leak the shared pool."""
+    global _worker_client
+    if _worker_client is not None:
+        try:
+            await _worker_client.aclose()
+        except Exception:
+            pass
+        _worker_client = None
+
+
 async def worker_call(node_url: str, method: str, path: str, json_body: dict | None = None,
                       timeout: float = 30.0) -> dict:
     url = f"{node_url.rstrip('/')}{path}"
     try:
-        async with httpx.AsyncClient(timeout=timeout) as client:
-            resp = await client.request(
-                method, url,
-                json=json_body,
-                headers={"Authorization": f"Bearer {settings.worker_token}"},
-            )
+        resp = await _client().request(
+            method, url,
+            json=json_body,
+            headers={"Authorization": f"Bearer {settings.worker_token}"},
+            timeout=timeout,
+        )
     except (httpx.HTTPError, OSError) as exc:
         raise WorkerError(f"worker unreachable ({type(exc).__name__})") from exc
     if resp.status_code >= 400:

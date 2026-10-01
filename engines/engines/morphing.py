@@ -80,13 +80,19 @@ class MorphingEngine(Engine):
         sizes = [int(s) for s in (profile.get("sizes") or []) if s > 0]
         gap_ms = max(0.0, float(profile.get("gap_ms") or 0))
 
-        stream = b"".join(ctx.frames)
-        if not stream:
+        stream = b"".join(ctx.frames) if (chunk > 0 or sizes) else None
+        if stream == b"":
             ctx.frames = []
             ctx.meta["inter_delay_s"] = 0.0
             return ctx
         if chunk <= 0 and not sizes:
-            ctx.frames = [stream]
+            # TRUE passthrough for the default (baseline) profile: return the
+            # frames EXACTLY as received instead of joining the whole batch
+            # into one giant message. The concatenated byte stream is what
+            # the relay preserves — and the old join made a multi-MB batch
+            # leave the middleware as a single WS frame that permessage-
+            # deflate compressed synchronously in the console event loop
+            # (the measured 10-25s panel-freeze root cause).
             ctx.meta["inter_delay_s"] = 0.0
             return ctx
         out: list[bytes] = []

@@ -97,6 +97,10 @@ async def lifespan(_app):
     yield
     if volume_task is not None:
         volume_task.cancel()
+    # release the shared console->worker client pool before the DB
+    from .services.workers import close_worker_client
+
+    await close_worker_client()
     await close_db()
     log.info("EMUNEL Console stopped")
 

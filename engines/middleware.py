@@ -142,7 +142,9 @@ class _WSConnection:
         self._first_ts: float | None = None
         self._flushing = False
         self._closed = False
-        self._data_event = asyncio.Event()
+        self._data_event = asyncio.Event()    # flusher: data is available
+        self._space_event = asyncio.Event()   # senders: buffer has room again
+        self._space_event.set()               # room available initially
         self._flush_task: asyncio.Task | None = None
         self.up_bytes = 0
         self.down_bytes = 0
@@ -173,19 +175,25 @@ class _WSConnection:
         if self._closed or not data:
             return
         hard_cap = self.cfg.coalesce_max_buffer
-        # backpressure: never let the buffer run away on a stalled client.
+        # Backpressure: the buffer is a HARD cap on queued bytes — the sender
+        # (the gateway relay coroutine) waits until the flusher frees room.
+        # ROOT-CAUSE FIX for the panel freeze: the old condition required
+        # `self._flushing` to be true, so a flood of downlink frames accrued
+        # UNBOUNDED between flusher wakeups — multi-MB batches that the frame
+        # pipeline then emitted as giant single WS messages (compressed
+        # synchronously by permessage-deflate inside the event loop).
         # BOUNDED wait (task 6): a flush stuck longer than the timeout means
         # the client is gone — we drop the connection instead of pinning
         # the coroutine (and its buffers) forever.
         deadline = time.monotonic() + self.cfg.backpressure_timeout_s
-        while self.pending >= hard_cap and self._flushing and not self._closed:
+        while self.pending >= hard_cap and not self._closed:
             if time.monotonic() >= deadline:
                 self._closed = True
                 raise ConnectionError("ws backpressure timeout (stalled client)")
-            self._data_event.clear()
+            self._space_event.clear()
             try:
                 await asyncio.wait_for(
-                    self._data_event.wait(),
+                    self._space_event.wait(),
                     timeout=min(1.0, max(0.01, deadline - time.monotonic())))
             except asyncio.TimeoutError:
                 pass
@@ -255,6 +263,19 @@ class _WSConnection:
             out_frames = [bytes(f) for f in (ctx.frames or []) if isinstance(f, (bytes, bytearray)) and f]
             if not out_frames:
                 out_frames = frames
+            # HARD frame ceiling (root-cause fix): whatever the pipeline
+            # produced, no single WebSocket message may exceed
+            # max_frame_bytes. A multi-MB message is compressed by
+            # permessage-deflate SYNCHRONOUSLY in the console event loop
+            # (measured: 10-25s panel stalls) and rejected by strict clients
+            # (>4MB -> 1009 close). Splitting preserves the byte stream —
+            # WS message boundaries are soft for every EMUNEL transport.
+            cap = max(1024, int(self.cfg.max_frame_bytes))
+            if any(len(f) > cap for f in out_frames):
+                sized: list[bytes] = []
+                for f in out_frames:
+                    sized.extend(f[i:i + cap] for i in range(0, len(f), cap))
+                out_frames = sized
             # exact single-frame passthrough keeps text frames as text
             if len(batch) == 1 and len(out_frames) == 1 and out_frames[0] == batch[0][0] \
                     and batch[0][1]:
@@ -276,6 +297,7 @@ class _WSConnection:
         finally:
             self._flushing = False
             self._data_event.set()
+            self._space_event.set()
             if final:
                 self._closed = True
 

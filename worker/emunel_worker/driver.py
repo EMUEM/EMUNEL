@@ -485,8 +485,28 @@ class ProcessDriver(BaseDriver):
         path = Path(handle.meta.get("log_file", ""))
         if not path.exists():
             return []
-        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
-        return lines[-tail:]
+        # The log file grows unboundedly with relay traffic (2+ INFO lines
+        # per connection). Reading it WHOLE stalled the worker's event loop
+        # for the full read+decode+splitline on every /logs poll — the panel
+        # Logs tab made every other worker endpoint wait behind it. Tail-read
+        # only the last window, off the event loop.
+        return await asyncio.to_thread(self._tail_read, path, tail)
+
+    @staticmethod
+    def _tail_read(path: Path, tail: int, window: int = 1_048_576) -> list[str]:
+        """Read only the trailing `window` bytes of a log file."""
+        try:
+            with path.open("rb") as fh:
+                fh.seek(0, os.SEEK_END)
+                size = fh.tell()
+                fh.seek(max(0, size - window))
+                data = fh.read(window)
+        except OSError:
+            return []
+        lines = data.decode("utf-8", errors="replace").splitlines()
+        if size > window and lines:
+            lines = lines[1:]          # first line is likely partial
+        return lines[-max(1, tail):]
 
 
 def select_driver(data_root: Path) -> tuple[BaseDriver, str]:

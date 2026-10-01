@@ -91,6 +91,13 @@ async def _close_core_clients() -> None:
         except Exception:
             pass
     _core_clients.clear()
+    global _probe_client
+    if _probe_client is not None:
+        try:
+            await _probe_client.aclose()
+        except Exception:
+            pass
+        _probe_client = None
 
 
 def _stream_core(upstream_resp):
@@ -148,14 +155,30 @@ def require_worker_token(request: Request) -> None:
         raise HTTPException(status_code=401, detail="unauthorized")
 
 
+# Shared probe client: health probes used to build a FRESH httpx client per
+# call — every Link-page /status poll paid connect+teardown and could leave
+# the pool in TIME_WAIT churn during rapid section switching. Bounded, tiny.
+_probe_client: httpx.AsyncClient | None = None
+
+
+def _probe_http() -> httpx.AsyncClient:
+    global _probe_client
+    if _probe_client is None or _probe_client.is_closed:
+        _probe_client = httpx.AsyncClient(
+            timeout=httpx.Timeout(connect=1.0, read=3.0, write=1.0, pool=3.0),
+            limits=httpx.Limits(max_connections=16, max_keepalive_connections=8),
+        )
+    return _probe_client
+
+
 async def probe_core(port: int, token: str, timeout: float = 3.0) -> dict | None:
     """Health-probe a running Core. Returns its health payload or None."""
     try:
-        async with httpx.AsyncClient(timeout=timeout) as client:
-            resp = await client.get(f"http://127.0.0.1:{port}/health")
-            if resp.status_code != 200:
-                return None
-            return resp.json()
+        resp = await _probe_http().get(
+            f"http://127.0.0.1:{port}/health", timeout=timeout)
+        if resp.status_code != 200:
+            return None
+        return resp.json()
     except (httpx.HTTPError, OSError):
         return None
 
