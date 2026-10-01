@@ -84,7 +84,7 @@ EMUNEL gives you your own proxy **panel**: spin up isolated VLESS / Trojan / Sha
 
 That's it. No required variables — SQLite, secrets and the admin account are auto-provisioned. Attach a volume at `/data` so data survives redeploys, and optionally add `DATABASE_URL` (PostgreSQL) for production scale.
 
-Full guides: [Railway](docs/RAILWAY.md) · [Deployment](docs/DEPLOYMENT.md) · [Docker Compose](deploy/docker/docker-compose.yml)
+Full guides: [Railway](docs/RAILWAY.md) · [Deployment](docs/DEPLOYMENT.md) · [Docker Compose](deploy/docker/docker-compose.yml) · [Iran connectivity](docs/IRAN.md)
 
 **Local:**
 

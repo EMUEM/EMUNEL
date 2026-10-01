@@ -486,6 +486,12 @@ async def instance_subscription(token: str, request: Request):
     from ..config import settings as _settings
 
     fmt = (request.query_params.get("fmt") or "").strip().lower()
+    # ?tune=iran — client-side hardening for the current Iranian censor:
+    # rotates the uTLS fingerprint per connection (fp=randomized) so the
+    # DPI cannot fingerprint-blocklist the panel's TLS hellos. Opt-in
+    # because very old client builds do not know the keyword.
+    tune = (request.query_params.get("tune") or "").strip().lower()
+    tuned = tune in ("iran", "1", "on", "true")
 
     target = await _resolve_endpoint(request, token)
     if target is None:
@@ -524,6 +530,10 @@ async def instance_subscription(token: str, request: Request):
     except Exception as exc:
         return _page("Unavailable", f"Could not read the instance configs: {str(exc)[:160]}",
                      status=502)
+    if tuned:
+        from .irantune import iran_tune_url
+
+        links = [iran_tune_url(u) for u in links]
 
     # Real quota state — the same numbers the panel shows. Two levels:
     # 1. the instance envelope (volume cap / time limit), and
@@ -631,6 +641,87 @@ async def instance_subscription(token: str, request: Request):
         links = [TELEGRAM_CONFIG] + [url for url in links if url != TELEGRAM_CONFIG]
     body = _b64.b64encode("\n".join(links).encode()).decode()
     return _Response(content=body, media_type="text/plain", headers=_headers())
+
+
+@router.get("/i/{token}/xray")
+async def instance_xray_config(token: str, request: Request, uuid: str = "",
+                               download: int = 0):
+    """Iran-tuned Xray client config for one instance config (or the first).
+
+    Parses the instance's share link and returns a COMPLETE importable Xray
+    client JSON with a ClientHello-fragment dialer chained in (the anti-DPI
+    fix for TLS-transported ws/xhttp configs) — see services/irantune.py.
+    REALITY links come back without the fragment chain (they borrow a
+    domestic handshake that needs none)."""
+    target = await _resolve_endpoint(request, token)
+    if target is None:
+        if _is_browser_request(request):
+            return _page("Endpoint not found",
+                         "This endpoint doesn't exist or its instance was removed.",
+                         status=404)
+        return _tiny(404, "endpoint not found")
+    if target.get("stopped"):
+        if _is_browser_request(request):
+            return _page("Instance restarting",
+                         "The instance behind this endpoint is starting or "
+                         "restarting. Try again shortly.", status=503)
+        return _tiny(503, "instance not running", retry_after=5)
+
+    from ..config import settings as _settings
+
+    pool = get_pool(request)
+    inst = await pool.fetchrow(
+        "SELECT name, status, public_host FROM instances WHERE id = $1",
+        target["instance_id"],
+    )
+    if inst is None or inst["status"] != "running":
+        return _tiny(503, "instance not running", retry_after=5)
+
+    host = (request.query_params.get("host")
+            or inst["public_host"]
+            or (request.headers.get("x-forwarded-host") or "").split(",")[0].strip()
+            or request.headers.get("host") or "").split(":")[0]
+    if not host:
+        return _tiny(400, "missing host (append ?host=<your-domain>)")
+
+    uuids = [u.strip() for u in [uuid] if u.strip()]
+    try:
+        client = _worker_client()
+        resp = await client.post(
+            f"{target['worker_url'].rstrip('/')}{target['upstream']}/core/api/share",
+            json={"host": host, "path_prefix": f"/i/{token}", "uuids": uuids},
+            headers={"Authorization": f"Bearer {_settings.worker_token}",
+                     "Content-Type": "application/json"},
+            timeout=15.0,
+        )
+        resp.raise_for_status()
+        configs = [c for c in resp.json().get("links", []) if c.get("share_url")]
+    except Exception as exc:
+        return _tiny(502, f"could not read configs: {str(exc)[:120]}")
+
+    chosen = None
+    if uuids:
+        chosen = next((c for c in configs if c.get("uuid") == uuids[0]), None)
+    if chosen is None:
+        chosen = next(iter(configs), None)
+    if chosen is None:
+        return _tiny(404, "no configs on this instance")
+
+    from .irantune import UnsupportedConfig, build_xray_fragment_config
+
+    try:
+        payload = build_xray_fragment_config(chosen["share_url"])
+    except UnsupportedConfig as exc:
+        return _tiny(422, f"cannot Iran-tune this config: {exc}")
+
+    from fastapi.responses import JSONResponse as _JSON
+
+    headers = {"Cache-Control": "no-store"}
+    if download:
+        safe = "".join(c if c.isalnum() or c in "-_" else "_" for c in (chosen.get("label") or "config"))
+        headers["Content-Disposition"] = (
+            f'attachment; filename="emunel-{safe or "config"}-xray.json"')
+    return _JSON(content=payload, headers=headers)
 
 
 @router.api_route("/i/{token}/{path:path}", methods=["GET", "POST", "PUT", "DELETE", "PATCH", "OPTIONS", "HEAD"])

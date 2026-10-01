@@ -466,23 +466,41 @@ async def instance_config(instance_id: str, request: Request,
     error = None
     if node_url:
         try:
-            import httpx as _httpx
-            from ..config import settings as _settings
-
-            async with _httpx.AsyncClient(timeout=15) as client:
-                resp = await client.post(
-                    f"{node_url.rstrip('/')}/worker/api/instances/{instance_id}/proxy/core/api/share",
-                    json={"host": host, "path_prefix": path_prefix,
-                          "uuids": [r["link_uuid"] for r in link_rows]},
-                    headers={"Authorization": f"Bearer {_settings.worker_token}",
-                             "Content-Type": "application/json"},
-                )
-                resp.raise_for_status()
-                configs = resp.json().get("links", [])
+            resp = await worker_svc.worker_call(
+                node_url, "POST",
+                f"/worker/api/instances/{instance_id}/proxy/core/api/share",
+                json_body={"host": host, "path_prefix": path_prefix,
+                           "uuids": [r["link_uuid"] for r in link_rows]},
+                timeout=15.0,
+            )
+            if isinstance(resp, dict):
+                configs = resp.get("links", [])
         except Exception as exc:
             error = str(exc)[:200]
     return {"endpoint_path": path_prefix, "hostname": host,
             "configs": configs, "error": error}
+
+
+@router.get("/instances/{instance_id}/health")
+async def instance_health(instance_id: str, request: Request,
+                          user: asyncpg.Record = Depends(current_user)):
+    """Server-side reachability of this instance's configs: core liveness,
+    the public HTTPS path, and the panel-wide REALITY TCP route. This is the
+    operator's half of "why do the configs not ping" — the Iran/DPI half is
+    documented in docs/IRAN.md."""
+    pool = get_pool(request)
+    inst = await owned_instance(pool, user["id"], instance_id)
+    if inst["status"] != "running":
+        return {"status": "stopped", "instance_status": inst["status"]}
+    host_hint = (request.query_params.get("host")
+                 or (request.headers.get("x-forwarded-host") or "").split(",")[0].strip()
+                 or request.headers.get("host") or "").split(":")[0]
+    from ..services.health import health_snapshot
+
+    try:
+        return await health_snapshot(pool, instance_id, host_hint)
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"health probe failed: {str(exc)[:160]}")
 
 
 @router.post("/instances/{instance_id}/announce-host")

@@ -497,7 +497,10 @@ function viewInst(id){
         '<p class="mut" style="font-size:12.5px;margin:6px 0 10px">One URL, <b>all 4 protocols</b> (VLESS, Trojan, Shadowsocks, xHTTP). Add it under Subscriptions in your client — it auto-updates.</p>'+
         '<div class="row"><div class="mono grow" id="suburl" style="background:var(--bg2);border:1px solid var(--bd);border-radius:7px;padding:8px 10px;word-break:break-all"></div><button class="btn sm pri" id="subc">Copy</button><a class="btn sm" id="subo" target="_blank" rel="noopener">Open</a></div>'+
         '<div class="row" style="margin-top:9px;gap:6px"><span class="ftx" style="font-size:11.5px">Formats:</span>'+
-        '<button class="btn sm" id="sub-v2">v2ray/Clash Verge</button><button class="btn sm" id="sub-sb">sing-box</button><button class="btn sm" id="sub-cl">Clash Meta</button></div>'+
+        '<button class="btn sm" id="sub-v2">v2ray/Clash Verge</button><button class="btn sm" id="sub-sb">sing-box</button><button class="btn sm" id="sub-cl">Clash Meta</button><button class="btn sm" id="sub-ir" title="Same configs with a rotating uTLS fingerprint (fp=randomized) — for the current Iranian censor">Iran-tuned</button></div>'+
+        '<div class="card" style="margin-top:14px"><div class="row" style="justify-content:space-between;flex-wrap:wrap;gap:8px"><h3>Reachability</h3><button class="btn sm" id="hl-r">Re-probe</button></div>'+
+        '<p class="mut" style="font-size:12.5px;margin:6px 0 8px">Server-side view of why configs do or don\'t ping: the proxy Core answering, the public HTTPS path, and the REALITY TCP route. If everything here is green but clients in Iran still fail, the blocker is on the Iran side — see docs/IRAN.md (fragment Xray configs / REALITY).</p>'+
+        '<div id="hl-b" class="mut">Probing…</div></div>'+
         '<div class="card" style="margin-top:14px"><div class="row" style="justify-content:space-between;flex-wrap:wrap;gap:8px"><h3>Individual configs</h3><div class="row" style="gap:6px">'+
           '<span class="ftx" id="cf-n" style="font-size:11.5px"></span>'+
           '<input class="inp" id="cf-cnt" type="number" min="0" max="50" style="width:72px" title="Set the number of configs" placeholder="count">'+
@@ -541,7 +544,7 @@ function viewInst(id){
           '<div class="row" style="gap:5px"><button class="btn sm" data-edt="'+esc(uuid)+'">Edit</button><button class="btn sm" data-tgl="'+esc(uuid)+'">'+((l&&l.active===false)?"Enable":"Disable")+'</button><button class="btn sm" data-rst="'+esc(uuid)+'">Reset</button><button class="btn sm dng" data-del="'+esc(uuid)+'">Delete</button></div></div>'+
           meter+kv+
           (url?'<div class="mono" style="margin-top:7px;background:var(--bg2);border:1px solid var(--bd);border-radius:7px;padding:8px 10px;word-break:break-all;max-height:90px;overflow:auto">'+esc(url)+"</div>"+
-          '<div class="row" style="margin-top:6px"><button class="btn sm pri" data-copy="'+esc(url)+'">Copy</button><button class="btn sm" data-qr="'+esc(url)+'">QR</button></div>'
+          '<div class="row" style="margin-top:6px"><button class="btn sm pri" data-copy="'+esc(url)+'">Copy</button><button class="btn sm" data-qr="'+esc(url)+'">QR</button><button class="btn sm" data-xry="'+esc(uuid)+'" title="Download a complete Xray client JSON for this config with ClientHello fragmentation pre-wired (anti-DPI)">Xray (fragment)</button></div>'
           :'<p class="ftx" style="font-size:11.5px;margin:6px 0 0">No client link while this config is '+stL[0].toLowerCase()+" — enable it or raise its quota.</p>")+
           '<div id="ed-'+esc(uuid)+'" style="display:none;margin-top:10px;background:var(--bg2);border:1px solid var(--bd);border-radius:9px;padding:12px">'+
           '<div class="row" style="flex-wrap:wrap;margin-bottom:10px"><div class="fld grow" style="min-width:150px;margin:0"><label>Name</label><input class="inp ed-n" maxlength="80" placeholder="e.g. Friend iPhone" value="'+esc(((l&&l.label)||(c&&c.label)||"").toString())+'"></div><div class="grow"></div></div>'+
@@ -557,6 +560,25 @@ function viewInst(id){
       function edUnit(l){if(!l||!l.limit_bytes)return "GB";var n=l.limit_bytes;if(n>=1073741824)return "GB";if(n>=1048576)return "MB";return "KB"}
       function edDays(l){if(!l||!l.expires_at)return "";var s=l.seconds_remaining;return s==null?"":+(s/86400).toFixed(3)}
       var cfgLinkUuids=[];
+      var epTok="";var hlTimer=null;
+      function loadHealth(){
+        api("GET","/api/instances/"+id+"/health?host="+encodeURIComponent(location.host)).then(function(h){
+          var el=$("#hl-b");if(!el)return;
+          if(h.status==="stopped"){el.innerHTML='<span class="chip" style="color:var(--amb);border-color:var(--amb)">instance stopped</span>';return}
+          if(h.status==="no-endpoint"){el.innerHTML='<span class="ftx">no running endpoint — deploy the instance first</span>';return}
+          var col=h.status==="healthy"?"var(--grn)":(h.status==="down"?"var(--red)":"var(--amb)");
+          var html='<div class="row" style="flex-wrap:wrap;gap:8px;align-items:center"><span class="chip" style="color:'+col+';border-color:'+col+'">'+esc(h.status).toUpperCase()+'</span>';
+          if(h.core)html+='<span class="ftx">'+(h.core.ok?("Core OK · "+h.core.rtt_ms+"ms"):'<span style="color:var(--red)">Core unreachable</span>')+'</span>';
+          if(h.public_path)html+='<span class="ftx">'+(h.public_path.ok?("Public path OK · "+h.public_path.rtt_ms+"ms · HTTP "+h.public_path.http_status):('<span style="color:var(--red)">Public path FAIL · '+(h.public_path.error||("HTTP "+h.public_path.http_status))+'</span>'))+'</span>';
+          else if(!h.public_path&&h.core&&h.core.ok)html+='<span class="ftx">Public path: unknown host</span>';
+          if(h.reality&&h.reality.status==="ok")html+='<span class="ftx">REALITY '+esc(h.reality.target)+" · "+h.reality.rtt_ms+"ms</span>";
+          else if(h.reality&&h.reality.status==="unreachable")html+='<span class="ftx" style="color:var(--red)">REALITY '+esc(h.reality.target)+' unreachable</span>';
+          var hist=(h.history||[]).slice(-30);var okN=hist.filter(function(x){return x.ok}).length;
+          if(hist.length)html+='<span class="ftx">'+okN+"/"+hist.length+" probes OK · every "+(h.interval_s||30)+"s</span>";
+          html+='</div>';
+          el.innerHTML=html;
+        }).catch(function(e){var el=$("#hl-b");if(el)el.innerHTML='<span class="ftx">health unavailable: '+esc(e.message)+"</span>"});
+      }
       function loadCfg(){
         // tell the server the public host we're browsing on (edge hides it)
         api("POST","/api/instances/"+id+"/announce-host",{host:location.host}).catch(function(){});
@@ -574,8 +596,10 @@ function viewInst(id){
             var v2=location.origin+"/i/"+d.endpoint_path.split("/i/")[1]+"/sub?host="+location.host;
             $("#sub-v2").onclick=function(){navigator.clipboard&&navigator.clipboard.writeText(v2).then(function(){toast("v2ray sub URL copied","ok",2500)})};
             $("#sub-sb").onclick=function(){navigator.clipboard&&navigator.clipboard.writeText(v2+"&fmt=singbox").then(function(){toast("sing-box sub URL copied","ok",2500)})};
-            $("#sub-cl").onclick=function(){navigator.clipboard&&navigator.clipboard.writeText(v2+"&fmt=clash").then(function(){toast("Clash sub URL copied","ok",2500)})};}
+            $("#sub-cl").onclick=function(){navigator.clipboard&&navigator.clipboard.writeText(v2+"&fmt=clash").then(function(){toast("Clash sub URL copied","ok",2500)})};
+            var subIr=$("#sub-ir");if(subIr)subIr.onclick=function(){navigator.clipboard&&navigator.clipboard.writeText(v2+"&tune=iran").then(function(){toast("Iran-tuned sub URL copied (rotating uTLS fingerprint)","ok",3500)})};}
           var pubHost=location.host;
+          if(d.endpoint_path)epTok=d.endpoint_path.split("/i/")[1]||"";
           var byUuid={};(d.configs||[]).forEach(function(c){if(c.uuid)byUuid[c.uuid]=c});
           var rows=[];var seen={};
           links.forEach(function(l){seen[l.uuid]=1;rows.push(linkRow(byUuid[l.uuid]||null,l,pubHost))});
@@ -596,6 +620,11 @@ function viewInst(id){
               $("#qrx",ov).onclick=function(){ov.remove()};
               api("POST","/api/instances/"+id+"/qr",{text:btn.dataset.qr}).then(function(svg){
                 $(".qrbox",ov).innerHTML=svg}).catch(function(e){ov.remove();toast(e.message,"err")});
+            }});
+          Array.prototype.forEach.call($("#cf-b").querySelectorAll("[data-xry]"),function(btn){
+            btn.onclick=function(){
+              if(!epTok){toast("No endpoint yet — deploy the instance first","err");return}
+              window.open(location.origin+"/i/"+encodeURIComponent(epTok)+"/xray?uuid="+encodeURIComponent(btn.dataset.xry)+"&host="+encodeURIComponent(location.host)+"&download=1","_blank");
             }});
           Array.prototype.forEach.call($("#cf-b").querySelectorAll("[data-edt]"),function(btn){
             btn.onclick=function(){var ed=$("#ed-"+btn.dataset.edt);if(ed)ed.style.display=ed.style.display==="none"?"block":"none"}});
@@ -657,6 +686,8 @@ function viewInst(id){
       }
       var setBtn=$("#cf-set");if(setBtn)setBtn.onclick=applyCount;
       $("#cf-r").onclick=loadCfg;var cf2=$("#cf-r2");if(cf2)cf2.onclick=loadCfg;loadCfg();
+      var hlR=$("#hl-r");if(hlR)hlR.onclick=loadHealth;loadHealth();
+      clearInterval(hlTimer);hlTimer=setInterval(function(){if(document.querySelector("#hl-b")&&$("#view"))loadHealth();else{clearInterval(hlTimer);hlTimer=null}},30000);
     }
     else if(tab==="volume"){
       b.innerHTML='<div class="card" style="max-width:620px"><div class="row" style="justify-content:space-between"><h3>'+ic("vol")+' Volume & time</h3><button class="btn sm" id="vrf">Refresh</button></div>'+
