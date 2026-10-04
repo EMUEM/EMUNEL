@@ -295,3 +295,48 @@ relay teardown, shared clients, abort-cleanup, backpressure timeout,
 zero-frame feedback skip, emergency shed + panel restart, monitor line.
 Full suite: 320 passed + 13 subtests (was 298+13). Core/ and the panel UI
 files are untouched (git diff empty on both).
+
+## v1.5.1 — uninterrupted operation (the "every-minute few-second cut")
+
+Symptom: xHTTP tunnels went dead for a few seconds roughly every minute of
+quiet use, then recovered. Two independent killers, both verified in source:
+
+1. **Core session reaper** (`core/emunel_core/relay/xhttp.py`, NOT modified —
+   Core is untouchable): sessions whose `last_seen` is stale for 90s (30s
+   pre-TCP) are torn down. Real Xray clients send no idle uplink data
+   (verified against Xray-core v26.3.27 — stream-up holds one POST + one
+   GET, packet-up posts only with data; xmux keepalives are H2 PINGs that
+   never appear as request bodies), so a merely quiet tunnel was always
+   reaped.
+2. **Railway edge policy** (docs.railway.app specs-and-limits, Oct 2026):
+   idle HTTP/1.1 connections closed after 60s between requests; requests
+   with no data closed after 5 min; hard 15-min request cap. WebSockets are
+   exempt from all of it.
+
+Fixes (console/worker layer only, `core/` diff = 0 lines):
+
+* `worker/emunel_worker/main.py` — `_SessionKeepalive`: per live
+  (port, uuid, session_id) a loopback task POSTs an **empty body** to
+  `packet-up/{uuid}/{sid}/0` every `EMUNEL_XHTTP_KEEPALIVE_SEC` (45s,
+  10–600, 0=off). Verified pure no-op on the Core: refreshes `last_seen`
+  and returns before any seq/writer/quota interaction. Registration is
+  refcounted (stream-up POST + GET share one task) and released in
+  `_stream_core`'s guaranteed finally — normal AND client-abort path — so
+  dead sessions are still reaped ~90s after the client truly leaves.
+  Monitor line now includes `xhttp_keepalive=N`.
+* `console/.../services/irantune.py` — generated client configs carry
+  `sockopt.tcpKeepAliveIdle=15` / `tcpKeepAliveInterval=5` (fields verified
+  against Xray-core v26.3.27 `infra/conf/transport_internet.go`) on both
+  the proxy outbound and the fragment dialer — Iranian NAT bindings stay
+  warm, resumed loads skip a full TLS+fragment re-handshake.
+* Docs: `docs/IRAN.md` §6.1 (edge policy table + fix ladder),
+  `docs/RAILWAY.md` (edge limits section), `.env.example` (+3 knobs).
+* Tests: `tests/test_xhttp_keepalive.py` (19) — regex matrix, interval
+  clamps/off, refcounting, loop behavior (URL + empty body verified),
+  error swallowing, stream on_done on both paths, full instance_proxy
+  integration with a real loopback HTTP server (register→stream→release),
+  irantune sockopt.
+
+Full suite at this commit: 378 passed + 20 subtests (was 359+13, +19
+tests, zero regressions). For absolute zero-cut operation prefer ws links —
+WebSocket is exempt from every Railway edge limit.

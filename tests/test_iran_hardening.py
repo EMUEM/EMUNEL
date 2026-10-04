@@ -121,7 +121,13 @@ class IranTuneUnitTests(unittest.TestCase):
         reality = proxy["streamSettings"]["realitySettings"]
         self.assertEqual(reality["password"], "PUBKEYBASE64==")
         self.assertEqual(reality["shortId"], "0123abcd")
-        self.assertNotIn("sockopt", proxy["streamSettings"])
+        # v1.5.1: REALITY now carries TCP-keepalive sockopt (NAT warmth) —
+        # the fragment CHAIN must still be absent
+        opt = proxy["streamSettings"].get("sockopt", {})
+        self.assertNotIn("dialerProxy", opt)
+        self.assertTrue(
+            {"tcpKeepAliveIdle", "tcpKeepAliveInterval"} & set(opt),
+            "expected keepalive sockopt on REALITY links")
         self.assertFalse(any(o.get("tag") == "fragment-out" for o in cfg["outbounds"]))
 
     def test_trojan_uses_servers_password(self):

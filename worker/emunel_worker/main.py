@@ -100,9 +100,12 @@ async def _close_core_clients() -> None:
         _probe_client = None
 
 
-def _stream_core(upstream_resp):
+def _stream_core(upstream_resp, on_done=None):
     """aiter_raw wrapped so the upstream response is ALWAYS aclose()'d —
-    BackgroundTask alone skips cleanup on client disconnect (see above)."""
+    BackgroundTask alone skips cleanup on client disconnect (see above).
+    ``on_done`` (optional) runs in the same guaranteed finally — used by the
+    proxy to drop its xHTTP keepalive registration on BOTH the normal and
+    the aborted path."""
     async def _gen():
         try:
             async for chunk in upstream_resp.aiter_raw():
@@ -112,6 +115,11 @@ def _stream_core(upstream_resp):
                 await upstream_resp.aclose()
             except Exception:
                 pass
+            if on_done is not None:
+                try:
+                    on_done()
+                except Exception:
+                    log.exception("stream on_done callback failed")
     return _gen()
 
 
@@ -119,6 +127,100 @@ _WS_MAX_CONNECTIONS = max(0, int(os.environ.get("EMUNEL_WS_MAX_CONNECTIONS", "60
 _WS_MAX_FRAME_BYTES = int(os.environ.get("EMUNEL_WS_MAX_FRAME_BYTES", str(4 * 1024 * 1024)))
 _WS_WRITE_TIMEOUT = float(os.environ.get("EMUNEL_WS_WRITE_TIMEOUT", "10"))
 _MONITOR_SEC = float(os.environ.get("EMUNEL_MONITOR_SEC", "30"))
+
+
+# ── xHTTP session keepalive (minute-cut fix) ───────────────────────────────
+# The Core's xHTTP engine reaps sessions whose ``last_seen`` goes stale
+# (SESSION_IDLE_TIMEOUT_ACTIVE = 90s) — real Xray clients send NO idle
+# uplink data, so a tunnel that is merely QUIET (user reading a page) gets
+# its session torn down and the next click pays a full re-establishment
+# through the TLS chain: the user-visible "few-second cut every minute".
+# Real Xray servers keep a session alive as long as its GET is open, so
+# clients were never built to send keepalives — we supply them instead,
+# from the layer closest to the Core. An EMPTY-BODY POST to
+# ``{prefix}/packet-up/{uuid}/{sid}/0`` is a verified no-op on the Core:
+# it refreshes ``last_seen`` (twice) and returns BEFORE any seq/writer/
+# quota interaction. Loopback only — Railway's edge policies cannot touch it.
+import re as _re
+
+_XHTTP_SESSION_RE = _re.compile(
+    r"^(?P<prefix>xhttp-siz10|txhttp-siz10)/(?:stream-up|packet-up)/"
+    r"(?P<uuid>[0-9A-Za-z-]{36})/(?P<sid>[^/]+)$")
+
+
+def _keepalive_interval() -> float:
+    raw = os.environ.get("EMUNEL_XHTTP_KEEPALIVE_SEC", "45")
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return 45.0
+    if val <= 0:
+        return 0.0            # explicit off switch
+    return max(10.0, min(val, 600.0))
+
+
+class _SessionKeepalive:
+    """One refcounted background task per live (port, uuid, session_id).
+
+    ``acquire`` is called for every proxied long-lived xHTTP request
+    (stream-up POST uplink + the downlink GET); ``release`` runs in
+    ``_stream_core``'s guaranteed finally, so the task stops exactly when
+    the last proxied request for that session ends — dead sessions are
+    still reaped by the Core ~90s later. Errors inside the loop are
+    swallowed: a restarting Core kills the proxied streams too, which
+    releases the registration."""
+
+    def __init__(self) -> None:
+        self._entries: "dict[tuple[int, str, str], dict]" = {}
+
+    @property
+    def interval(self) -> float:
+        if not hasattr(self, "_interval"):
+            self._interval = _keepalive_interval()
+        return self._interval
+
+    @property
+    def active(self) -> int:
+        return len(self._entries)
+
+    def acquire(self, port: int, prefix: str, uuid: str, sid: str) -> None:
+        if self.interval <= 0:
+            return
+        key = (port, uuid, sid)
+        ent = self._entries.get(key)
+        if ent is None:
+            ent = {"refs": 0, "task": asyncio.create_task(
+                self._loop(port, prefix, uuid, sid))}
+            self._entries[key] = ent
+        ent["refs"] += 1
+
+    def release(self, port: int, uuid: str, sid: str) -> None:
+        key = (port, uuid, sid)
+        ent = self._entries.get(key)
+        if ent is None:
+            return
+        ent["refs"] -= 1
+        if ent["refs"] <= 0:
+            self._entries.pop(key, None)
+            ent["task"].cancel()
+
+    async def _loop(self, port: int, prefix: str, uuid: str, sid: str) -> None:
+        # Sleep FIRST: the request that registered us just refreshed
+        # last_seen at the Core (session attach does that).
+        url = f"/{prefix}/packet-up/{uuid}/{sid}/0"
+        while True:
+            await asyncio.sleep(self.interval)
+            try:
+                await _core_client(port).post(url, content=b"")
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                # Core restarting / instance gone — the proxied streams are
+                # dying on their own and will release this registration.
+                pass
+
+
+_xhttp_keepalive = _SessionKeepalive()
 
 
 class _WsGuard:
@@ -344,6 +446,14 @@ async def instance_proxy(instance_id: str, path: str, request: Request, _=Depend
     # Shared bounded client per Core port (was: one fresh client PER request,
     # leaked when the caller disconnected mid-stream).
     client = _core_client(port)
+    # Keepalive registration: long-lived xHTTP requests (stream-up POST
+    # uplink, stream-up/packet-up downlink GET) get a loopback keepalive
+    # task so a merely QUIET tunnel is not reaped by the Core at 90s idle
+    # (the "few-second cut every minute" — see _SessionKeepalive above).
+    # Short-lived packet-up POSTs carry ``/seq`` and never match.
+    m = _XHTTP_SESSION_RE.match(path) if _xhttp_keepalive.interval > 0 else None
+    if m is not None:
+        _xhttp_keepalive.acquire(port, m.group("prefix"), m.group("uuid"), m.group("sid"))
     try:
         up_req = client.build_request(
             request.method, url, headers=headers,
@@ -353,13 +463,19 @@ async def instance_proxy(instance_id: str, path: str, request: Request, _=Depend
             content=None if request.method in ("GET", "HEAD", "OPTIONS") else request.stream(),
         )
         upstream = await client.send(up_req, stream=True)
+        on_done = None
+        if m is not None:
+            _port, _uuid, _sid = port, m.group("uuid"), m.group("sid")
+            on_done = lambda: _xhttp_keepalive.release(_port, _uuid, _sid)
         return StreamingResponse(
-            _stream_core(upstream),
+            _stream_core(upstream, on_done=on_done),
             status_code=upstream.status_code,
             headers={k: v for k, v in upstream.headers.items()
                      if k.lower() not in ("content-length", "transfer-encoding", "connection")},
         )
     except httpx.HTTPError:
+        if m is not None:
+            _xhttp_keepalive.release(port, m.group("uuid"), m.group("sid"))
         raise HTTPException(status_code=502, detail="upstream unavailable")
 
 
@@ -517,10 +633,11 @@ async def monitor_loop() -> None:
                 fds = -1
             log.info(
                 "monitor: rss=%.0fMB vms=%.0fMB fds=%d threads=%d "
-                "asyncio_tasks=%d ws_active=%d ws_rejected=%d core_clients=%d",
+                "asyncio_tasks=%d ws_active=%d ws_rejected=%d core_clients=%d "
+                "xhttp_keepalive=%d",
                 mem.rss / 1048576, mem.vms / 1048576, fds, proc.num_threads(),
                 len(asyncio.all_tasks()), _ws_guard.active, _ws_guard.rejected,
-                len(_core_clients),
+                len(_core_clients), _xhttp_keepalive.active,
             )
         except Exception:
             pass

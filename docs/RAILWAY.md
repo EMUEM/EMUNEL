@@ -96,6 +96,27 @@ Client → Railway edge → Console gateway (`/i/<token>/...`) → embedded
 Worker → Core. HTTP is streamed (xHTTP stream-up uploads work) and
 WebSocket is relayed frame-by-frame. No per-port exposure is needed.
 
+### Edge traffic limits (current policy — plan transports around them)
+
+Verified against `docs.railway.app/networking/public-networking/specs-and-limits`
+(October 2026):
+
+| Policy | Consequence |
+|---|---|
+| Idle HTTP/1.1 connections closed after 60s between requests | quiet h1 tunnels get cut every minute (h2 + WebSocket exempt) |
+| Requests closed after 5 minutes with no data transferred | an idle h2 stream still ends — XHTTP clients re-attach the session |
+| Requests capped at 15 minutes even while data flows | long transfers get a brief re-attach blip |
+| Request bodies must finish uploading within 5 minutes | crawling uploads are cut and re-sent |
+| WebSocket connections exempt from all duration/inactivity limits | **vless-ws / trojan-ws / vmess-ws are the zero-cut transports** |
+
+EMUNEL's mitigations (v1.5.1, console/worker layer only): xHTTP links carry
+`alpn=h2,http/1.1` (Xray then PINGs every 45s, which counts as data); the
+worker refreshes quiet xHTTP sessions via loopback empty-body `packet-up`
+POSTs (`EMUNEL_XHTTP_KEEPALIVE_SEC=45`) so the Core's 90s idle reaper stops
+cutting merely-quiet tunnels; generated client configs carry TCP keepalive
+sockopt. Full write-up: `docs/IRAN.md` §6.1. For guaranteed uninterrupted
+long-lived connections prefer **ws** links.
+
 ## Never-crash guarantees
 
 - **Build time**: the Dockerfile verifies every critical package imports

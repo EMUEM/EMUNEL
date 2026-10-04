@@ -161,13 +161,56 @@ server, outbound + `vless://` link with `security=reality`, vision flow).
   the 404-storm failure mode (v1.4.1), which *looks* like an Iran outage
   but is self-inflicted.
 
+### 6.1 Railway edge limits and the "few-second cut every minute"
+
+Railway's edge (verified against `docs.railway.app/networking/public-networking/
+specs-and-limits`, October 2026) enforces:
+
+| Rule | Effect on a tunnel |
+|---|---|
+| Idle **HTTP/1.1** connections closed after **60s between requests** | h1 tunnels cut every minute while quiet (h2 and WebSocket exempt) |
+| Requests **closed after 5 min with no data** transferred | an idle h2 request stream still ends — the client re-attaches |
+| Requests capped at **15 min** even with data ("keep-alive heartbeats" count as data) | active downloads get a brief re-attach blip at 15 min |
+| Request bodies must finish uploading within **5 min** | crawling uploads are cut — re-send |
+| **WebSockets exempt from all of the above** — indefinite, even idle | ws tunnels are the zero-cut option |
+
+What EMUNEL does about it (v1.5.1, all console/worker layer — zero Core
+changes):
+
+1. **Links already negotiate h2**: every xHTTP share link carries
+   `alpn=h2,http/1.1` (Core link generation, deployed since v1.2), so the
+   60-second idle-h1 rule does not apply. Xray also sends H2 PINGs every
+   45s by default (`ChromeH2KeepAlivePeriod`), which counts as "data
+   transferring" at the edge.
+2. **Worker session keepalive** (`EMUNEL_XHTTP_KEEPALIVE_SEC=45`): the
+   Core reaps xHTTP sessions whose `last_seen` is stale for 90s — real
+   Xray clients send no idle uplink data, so a merely *quiet* tunnel was
+   reaped and the next click paid a full re-establishment. The worker now
+   refreshes each live session with a loopback **empty-body POST to
+   `packet-up/{uuid}/{sid}/0`** — verified pure no-op on the Core (refreshes
+   `last_seen`, never touches seq/writer/quota). Loopback only: the edge
+   cannot see it, and it stops the moment the client's streams end, so
+   dead sessions are still reaped ~90s later.
+3. **Client TCP keepalive** (`EMUNEL_TCP_KEEPALIVE_IDLE=15`,
+   `EMUNEL_TCP_KEEPALIVE_INTERVAL=5`): every generated Xray config carries
+   `sockopt.tcpKeepAliveIdle/Interval` — Iranian mobile NATs stop dropping
+   the binding, so a resumed page load skips a full TLS+fragment
+   re-handshake (directly better perceived ping).
+
+Verification after deploy: worker log line `monitor: ... xhttp_keepalive=N`
+tracks live sessions, and the Core log should show **no**
+`teardown ... reason=idle-timeout` for streams you know are quiet. For
+absolute zero-cut operation give users **vless-ws** links — WebSocket is
+exempt from every edge limit above.
+
 ## 7. Quick reference — what to tell users in Iran
 
 | Symptom | Give them |
 |---|---|
 | "Config gives no ping at all" | §4.1 Xray fragment config (or §5 REALITY link) |
 | "Works but very slow / weak" | Expected under border throttling; REALITY route + `tune=iran` |
-| "Drops every few seconds" | §4.1 fragment (stops DPI resets); check Reachability for flaps |
+| "Drops every few seconds" | v1.5.1 keepalives fix the idle cuts; for heavy use prefer a **vless-ws** link (§6.1); check Reachability for flaps |
+| "Cut about every minute while idle" | That was the Core reaper + edge idle rules — fixed by the worker keepalive (§6.1); re-import the config to also get TCP keepalive |
 | "Panel itself won't open" | CDN fronting (§6) or wait out the throttle window |
 
 ## 8. Environment variables added by this work
@@ -180,3 +223,6 @@ server, outbound + `vless://` link with `security=reality`, vision flow).
 | `EMUNEL_TUNED_FINGERPRINT` | `randomized` | fp written by `?tune=iran` |
 | `EMUNEL_HEALTH_INTERVAL` | `30` (15–600) | Reachability probe cadence (s) |
 | `EMUNEL_HEALTH_MAX_PER_CYCLE` | `16` (1–128) | Probes per cycle — round-robin |
+| `EMUNEL_TCP_KEEPALIVE_IDLE` | `15` | `sockopt.tcpKeepAliveIdle` in generated client configs (0 = off) |
+| `EMUNEL_TCP_KEEPALIVE_INTERVAL` | `5` | `sockopt.tcpKeepAliveInterval` in generated client configs (0 = off) |
+| `EMUNEL_XHTTP_KEEPALIVE_SEC` | `45` (10–600, 0=off) | Worker loopback keepalive per live xHTTP session |

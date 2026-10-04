@@ -39,6 +39,15 @@ FRAGMENT_INTERVAL = os.environ.get("EMUNEL_FRAGMENT_INTERVAL", "10-20").strip() 
 # keyword for older clients which fall back to their default).
 TUNED_FINGERPRINT = os.environ.get("EMUNEL_TUNED_FINGERPRINT", "randomized").strip() or "randomized"
 
+# TCP keepalive for every generated client config (Xray sockopt fields
+# ``tcpKeepAliveIdle`` / ``tcpKeepAliveInterval``, seconds — verified
+# against Xray-core v26.3.27 ``infra/conf/transport_internet.go``). Iranian
+# mobile NATs drop idle mappings aggressively; keepalive probes every few
+# seconds keep the binding warm so a resumed page load skips a full
+# TLS+fragment re-handshake — directly better perceived ping.
+TCP_KEEPALIVE_IDLE = max(0, int(os.environ.get("EMUNEL_TCP_KEEPALIVE_IDLE", "15") or 0))
+TCP_KEEPALIVE_INTERVAL = max(0, int(os.environ.get("EMUNEL_TCP_KEEPALIVE_INTERVAL", "5") or 0))
+
 
 class UnsupportedConfig(ValueError):
     """The share link cannot be turned into an Iran-tuned Xray config."""
@@ -113,8 +122,17 @@ def parse_share_url(url: str) -> dict:
     }
 
 
+def _tcp_keepalive_sockopt() -> dict:
+    opt: dict = {}
+    if TCP_KEEPALIVE_IDLE > 0:
+        opt["tcpKeepAliveIdle"] = TCP_KEEPALIVE_IDLE
+    if TCP_KEEPALIVE_INTERVAL > 0:
+        opt["tcpKeepAliveInterval"] = TCP_KEEPALIVE_INTERVAL
+    return opt
+
+
 def _fragment_outbound() -> dict:
-    return {
+    out: dict = {
         "tag": "fragment-out",
         "protocol": "freedom",
         "settings": {
@@ -126,6 +144,13 @@ def _fragment_outbound() -> dict:
             },
         },
     }
+    # The fragment dialer performs the real TCP dial (dialerProxy chain),
+    # so it carries the keepalive too — probes flow on the same socket the
+    # tunnel lives on.
+    opt = _tcp_keepalive_sockopt()
+    if opt:
+        out["streamSettings"] = {"sockopt": opt}
+    return out
 
 
 def _stream_settings(p: dict, *, chain_fragment: bool) -> dict:
@@ -166,8 +191,13 @@ def _stream_settings(p: dict, *, chain_fragment: bool) -> dict:
         stream["grpcSettings"] = {"serviceName": p["grpc_service"] or "emunel"}
     else:  # raw
         stream["rawSettings"] = {"header": {"type": "none"}}
+    # TCP keepalive on the proxy outbound as well (covers REALITY and every
+    # transport); stacks with the fragment dialer's own sockopt above.
+    opt = _tcp_keepalive_sockopt()
     if chain_fragment:
-        stream["sockopt"] = {"dialerProxy": "fragment-out"}
+        opt["dialerProxy"] = "fragment-out"
+    if opt:
+        stream["sockopt"] = opt
     return stream
 
 
