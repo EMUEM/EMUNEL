@@ -14,6 +14,7 @@ from pathlib import Path
 from fastapi import FastAPI
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
+from starlette.middleware.gzip import GZipMiddleware
 
 from . import version
 from .db import close_db, init_pool
@@ -34,6 +35,30 @@ app = FastAPI(title="EMUNEL Console", docs_url=None, redoc_url=None,
 # Control-plane rate limiting (auth + panel APIs only — never the /i/* proxy
 # gateway; see RateLimitASGI for why). Pure ASGI, streaming-safe.
 app.add_middleware(RateLimitASGI)
+
+
+class SelectiveGZip:
+    """GZip for panel/API/subscription responses; NEVER for the /i/* proxy.
+
+    Panel HTML/JS/CSS and JSON compress ~4:1, which materially speeds the
+    console on throttled client links (Iran). The /i/<token>/... gateway
+    carries binary tunnel streams (xHTTP / VLESS) where gzip would only add
+    CPU, latency and protocol risk — those paths bypass compression
+    entirely. WebSocket upgrades never reach HTTP middleware anyway.
+    """
+
+    def __init__(self, app):
+        self._plain = app
+        self._gz = GZipMiddleware(app, minimum_size=512)
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http" or scope.get("path", "").startswith("/i/"):
+            await self._plain(scope, receive, send)
+        else:
+            await self._gz(scope, receive, send)
+
+
+app.add_middleware(SelectiveGZip)
 
 app.include_router(panel_router)
 app.include_router(auth.router)

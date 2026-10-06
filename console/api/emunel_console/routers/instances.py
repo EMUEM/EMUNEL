@@ -483,11 +483,15 @@ async def instance_config(instance_id: str, request: Request,
 
 @router.get("/instances/{instance_id}/health")
 async def instance_health(instance_id: str, request: Request,
-                          user: asyncpg.Record = Depends(current_user)):
+                          user: asyncpg.Record = Depends(current_user),
+                          cached: int = 0):
     """Server-side reachability of this instance's configs: core liveness,
     the public HTTPS path, and the panel-wide REALITY TCP route. This is the
     operator's half of "why do the configs not ping" — the Iran/DPI half is
-    documented in docs/IRAN.md."""
+    documented in docs/IRAN.md.
+
+    ``?cached=1`` reads the monitoring loop's last result without probing
+    (cheap enough for dashboard polls)."""
     pool = get_pool(request)
     inst = await owned_instance(pool, user["id"], instance_id)
     if inst["status"] != "running":
@@ -498,7 +502,8 @@ async def instance_health(instance_id: str, request: Request,
     from ..services.health import health_snapshot
 
     try:
-        return await health_snapshot(pool, instance_id, host_hint)
+        return await health_snapshot(pool, instance_id, host_hint,
+                                     cached_only=bool(cached))
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"health probe failed: {str(exc)[:160]}")
 

@@ -19,6 +19,7 @@ adaptive quota batching) is preserved so existing xHTTP clients keep working.
 from __future__ import annotations
 
 import asyncio
+import os
 import re
 import secrets
 import socket
@@ -35,10 +36,15 @@ from .vless import parse_vless_header
 
 log = get("network", "emunel.relay.xhttp")
 
-XHTTP_BUF = 1024 * 1024
-DOWNLINK_QUEUE_MAX = 512
+XHTTP_BUF = 256 * 1024           # downlink read chunk — bounds queued bytes
+DOWNLINK_QUEUE_MAX = 64          # 64 × 256KB = 16MB hard ceiling per session
 SESSION_IDLE_TIMEOUT = 30
 SESSION_IDLE_TIMEOUT_ACTIVE = 90
+# An open downlink GET is proof the client is alive (mirrors Xray-core: the
+# session lives as long as the downlink stream is open). The generator below
+# touches ``last_seen`` at this interval whenever the GET is still held open,
+# so a quiet-but-open tunnel is never reaped mid-conversation.
+DOWNLINK_TOUCH_INTERVAL = 20
 REAPER_INTERVAL = 10
 TCP_CONNECT_TIMEOUT = 10.0
 
@@ -113,10 +119,24 @@ class _AdaptiveFlow:
             self.high_water = max(FLOW_MIN_HW, self.high_water // 2)
 
 
+def _env_int(name: str, default: int, lo: int, hi: int) -> int:
+    """Tunable reaper windows (operators can lengthen without forking)."""
+    try:
+        val = int(os.environ.get(name, "") or default)
+    except ValueError:
+        return default
+    return max(lo, min(hi, val))
+
+
 class XHttpEngine:
     def __init__(self, ctx: RelayContext, prefix: str):
         self.ctx = ctx
         self.prefix = prefix
+        # Env-tunable liveness windows (defaults preserve historical behavior).
+        self.idle_timeout = _env_int("EMUNEL_XHTTP_IDLE", SESSION_IDLE_TIMEOUT, 5, 3600)
+        self.idle_timeout_active = _env_int("EMUNEL_XHTTP_IDLE_ACTIVE",
+                                            SESSION_IDLE_TIMEOUT_ACTIVE, 15, 7200)
+        self.touch_interval = _env_int("EMUNEL_XHTTP_TOUCH", DOWNLINK_TOUCH_INTERVAL, 2, 600)
         self.sessions: dict[tuple[str, str], dict] = {}
         self._lock = asyncio.Lock()
         self._reaper_started = False
@@ -209,7 +229,7 @@ class XHttpEngine:
                 stale = []
                 for (uuid, sid), s in self.sessions.items():
                     idle = now - s["last_seen"]
-                    limit = SESSION_IDLE_TIMEOUT_ACTIVE if s.get("tcp_open") else SESSION_IDLE_TIMEOUT
+                    limit = self.idle_timeout_active if s.get("tcp_open") else self.idle_timeout
                     if idle > limit:
                         stale.append((uuid, sid))
             for uuid, sid in stale:
@@ -460,8 +480,20 @@ class XHttpEngine:
         headers = _resp_headers("chrome")
 
         async def gen():
+            # While the client holds this GET open it is alive by definition
+            # (Xray-core keeps the session for as long as the downlink stream
+            # exists). Touch ``last_seen`` on every touch-interval tick with no
+            # data so an idle-but-open tunnel survives the reaper; data chunks
+            # refresh it as before.
             while True:
-                chunk = await sess["down_q"].get()
+                try:
+                    chunk = await asyncio.wait_for(sess["down_q"].get(),
+                                                   timeout=self.touch_interval)
+                except asyncio.TimeoutError:
+                    if sess.get("closed"):
+                        break
+                    sess["last_seen"] = time.time()
+                    continue
                 if chunk is None:
                     break
                 sess["last_seen"] = time.time()

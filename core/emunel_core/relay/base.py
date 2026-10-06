@@ -6,6 +6,7 @@ an explicit ``RelayContext`` instead of importing panel globals from main.py.
 from __future__ import annotations
 
 import asyncio
+import os
 import socket
 import time
 
@@ -144,14 +145,24 @@ class QuotaGate:
 
 
 def tune_socket(writer: asyncio.StreamWriter, sock_buf: int = SOCK_BUF) -> None:
-    """TCP_NODELAY + OS socket buffers to shave latency (ported from RVG)."""
+    """TCP_NODELAY + OS socket buffers to shave latency (ported from RVG).
+
+    Buffer policy: by default we do NOT pin SO_SNDBUF/SO_RCVBUF — an explicit
+    setsockopt() clamps the window to net.core.{w,r}mem_max (≈212KB on many
+    default hosts) and disables Linux TCP window autotuning, which caps
+    per-connection throughput on long-RTT paths (e.g. Iran↔Railway at
+    150-250ms). Letting the kernel autotune lets the window grow to MBs as
+    the path allows. Set EMUNEL_TCP_STATIC_BUF=1 to restore the legacy
+    static buffers (rollback escape hatch).
+    """
     try:
         sock = writer.transport.get_extra_info("socket")
         if sock is None:
             return
         sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, sock_buf)
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, sock_buf)
+        if os.environ.get("EMUNEL_TCP_STATIC_BUF", "").strip() in ("1", "true", "yes"):
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, sock_buf)
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, sock_buf)
         if hasattr(socket, "TCP_QUICKACK"):
             sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_QUICKACK, 1)
         if hasattr(socket, "TCP_USER_TIMEOUT"):

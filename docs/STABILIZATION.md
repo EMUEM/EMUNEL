@@ -340,3 +340,77 @@ Fixes (console/worker layer only, `core/` diff = 0 lines):
 Full suite at this commit: 378 passed + 20 subtests (was 359+13, +19
 tests, zero regressions). For absolute zero-cut operation prefer ws links —
 WebSocket is exempt from every Railway edge limit.
+
+## v1.6.0 — Core performance & quality upgrades (authorized core repair)
+
+Scope: the user explicitly authorized repairing/upgrading the Core
+("without breaking it"). These are surgical, wire-compatible changes —
+every protocol path, header and packet format is byte-identical; the full
+391-test suite (incl. 13 protocol roundtrips + full-stack passthrough
+equivalence) passes unchanged.
+
+### C1 — xHTTP downlink liveness (Core-side root fix for the periodic cut)
+
+`core/emunel_core/relay/xhttp.py` — the downlink GET generator now wraps
+`down_q.get()` in `asyncio.wait_for(touch_interval)` and touches
+`last_seen` on every timeout tick while the GET is held open. This mirrors
+real Xray-core semantics (the session lives as long as the downlink stream
+is open), so a merely quiet tunnel is never reaped mid-conversation — the
+"few-second cut every minute" is now fixed at BOTH layers (worker loopback
+keepalive v1.5.1 + Core liveness v1.6.0). When the client truly disconnects,
+Starlette's disconnect listener cancels the generator, the touch stops, and
+the reaper collects the session within the idle window — proven by test
+(open GET survives 1.5x the idle window in silence; closed GET is reaped).
+Windows are env-tunable: `EMUNEL_XHTTP_IDLE` (30), `EMUNEL_XHTTP_IDLE_ACTIVE`
+(90), `EMUNEL_XHTTP_TOUCH` (20).
+
+### C2 — downlink memory ceiling (Railway 512MB protection)
+
+`XHTTP_BUF` 1MB → 256KB and `DOWNLINK_QUEUE_MAX` 512 → 64: the hard cap on
+queued downlink bytes per session drops from a theoretical 512MB to 16MB.
+Healthy throughput is unchanged (256KB chunks are far above proxy-scale
+read sizes); a stalled client GET can no longer balloon process memory.
+The full 64-entry queue still blocks the TCP pump (entry backpressure
+preserved).
+
+### C3 — kernel TCP window autotuning (throughput on long-RTT paths)
+
+`core/emunel_core/relay/base.py` — `tune_socket` no longer pins
+`SO_SNDBUF`/`SO_RCVBUF` by default: an explicit `setsockopt()` clamps the
+window to `net.core.wmem_max` (≈212KB on default hosts) AND disables Linux
+TCP window autotuning, which caps per-connection throughput on the
+Iran↔Railway path (150-250ms RTT). Letting the kernel autotune lets the
+window grow to MBs as the path allows. `TCP_NODELAY`, `TCP_QUICKACK` and
+`TCP_USER_TIMEOUT` remain unconditional. `EMUNEL_TCP_STATIC_BUF=1`
+restores the legacy static buffers as a rollback escape hatch.
+
+### P1 — selective gzip
+
+`console/.../main.py` — `SelectiveGZip` compresses panel HTML/JS/CSS, API
+JSON and subscription feeds (~4:1) so the console loads materially faster
+on throttled client links. The `/i/<token>/...` proxy gateway is exempt by
+path prefix — binary tunnel streams are never gzipped (CPU/latency/protocol
+risk). Verified by middleware-level ASGI tests: tunnel paths byte-identical,
+panel paths `Content-Encoding: gzip` and roundtrip-decodable.
+
+### P2 — cached-only health reads
+
+`console/.../services/health.py` — `snapshot(cached_only=True)` (router:
+`?cached=1`) never fires probes: dashboard polls read the monitoring loop's
+last result or a `no-data` marker. The legacy inline-probe path is
+unchanged for the instance page.
+
+### P3 — dashboard: real Edge RTT + per-instance health chips
+
+`console/frontend/.../dashboard.js` — a fifth stat card measures the
+operator's actual user-path latency (browser → `/version`, median of 3
+cache-busted fetches, color-graded) with a re-measure button; running
+instance cards show a live health chip (`healthy/degraded/down · core
+RTT`) from cached monitor data, capped at 8 parallel reads.
+
+Tests: `tests/test_core_perf_upgrade.py` (13) — liveness survival + touch
+proven + functional relay after idle + reaped-after-close, buffer ceiling
+constants + live queue maxsize, env clamps, tune_socket opt-in matrix,
+gzip bypass/compression/no-accept-encoding, cached-only semantics +
+legacy-probe preservation. Full suite at this commit: 391 passed +
+20 subtests (was 378+20, +13, zero regressions).

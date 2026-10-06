@@ -256,8 +256,15 @@ class _HealthMonitor:
                           "host_hint": "", "last": None, "checked_epoch": 0.0})
         state["host_hint"] = host
 
-    async def snapshot(self, pool, instance_id: str, host_hint: str = "") -> dict:
-        """Health snapshot; probes inline when the state is cold or stale."""
+    async def snapshot(self, pool, instance_id: str, host_hint: str = "",
+                      cached_only: bool = False) -> dict:
+        """Health snapshot; probes inline when the state is cold or stale.
+
+        ``cached_only=True`` never probes — it returns the last known state
+        (the background loop refreshes it every cycle) or a no-data marker.
+        Used by cheap dashboard polls so the overview can never trigger a
+        probe storm.
+        """
         await self.ensure_started(pool)
         if host_hint:
             self.remember_host_hint(instance_id, host_hint)
@@ -265,7 +272,7 @@ class _HealthMonitor:
 
         fresh = (state is not None and state.get("last") is not None
                  and time.time() - (state.get("checked_epoch") or 0) < INTERVAL_S)
-        if not fresh:
+        if not fresh and not cached_only:
             running = [r for r in await self._running_instances(pool)
                        if r["id"] == instance_id]
             if not running:
@@ -278,6 +285,11 @@ class _HealthMonitor:
             core = await self._probe_core(row["id"], row["node_id"])
             self._record(instance_id, core, public)
             state = self._states.get(instance_id)
+
+        if state is None or not state.get("last"):
+            return {"status": "no-data",
+                    "detail": "health probe has not run yet — open the instance "
+                              "page or wait for the next monitoring cycle"}
 
         core = (state or {}).get("last", {}).get("core") or {}
         public = (state or {}).get("last", {}).get("public")
@@ -306,5 +318,7 @@ class _HealthMonitor:
 monitor = _HealthMonitor()
 
 
-async def health_snapshot(pool, instance_id: str, host_hint: str = "") -> dict:
-    return await monitor.snapshot(pool, instance_id, host_hint)
+async def health_snapshot(pool, instance_id: str, host_hint: str = "",
+                          cached_only: bool = False) -> dict:
+    return await monitor.snapshot(pool, instance_id, host_hint,
+                                  cached_only=cached_only)
